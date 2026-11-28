@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      #packages.config restore through msbuild, no nuget.exe needed
+      - name: restore
+        run: msbuild ScrobblerBrainzPlus.sln -t:restore -p:RestorePackagesConfig=true
+
+      - name: build
+        run: msbuild ScrobblerBrainzPlus.sln -p:Configuration=Release "-p:Platform=Any CPU"
+
+      - name: package
+        id: package
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content Properties/AssemblyInfo.cs -Raw), 'AssemblyVersion\("([\d.]+)"\)').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "tag $env:GITHUB_REF_NAME doesn't match AssemblyVersion $version"
+          }
+          $zip = "mb_ScrobblerBrainzPlus-$version.zip"
+          #ship the same files as upstream: the plugin and taglib#
+          Compress-Archive -Path bin/Release/mb_ScrobblerBrainzPlus.dll, bin/Release/TagLibSharp.dll -DestinationPath $zip
+          #release notes are this version's changelog section
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $notes = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($version))\b.*?\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
+          Set-Content -Path release-notes.md -Value $notes
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip }}
+          path: ${{ steps.package.outputs.zip }}
+
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.package.outputs.zip }}
+          body_path: release-notes.md

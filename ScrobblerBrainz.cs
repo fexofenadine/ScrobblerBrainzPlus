@@ -9,6 +9,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Web;
 using TagLib;
+using Properties = ScrobblerBrainzPlus.Properties;
 
 namespace MusicBeePlugin
 {
@@ -22,7 +23,7 @@ namespace MusicBeePlugin
         public System.Windows.Forms.TextBox userTokenTextBox;
 
         // Settings:
-        public string settingsSubfolder = "ScrobblerBrainz\\"; // Plugin settings subfolder.
+        public string settingsSubfolder = "ScrobblerBrainzPlus\\"; // Plugin settings subfolder.
         public string settingsFile = "usertoken"; // Old plugin settings file.
 
         // Scrobble metadata:
@@ -42,19 +43,21 @@ namespace MusicBeePlugin
 
             // Plugin version:
             about.VersionMajor = 2;
-            about.VersionMinor = 0;
-            about.Revision = 1;
+            about.VersionMinor = 1;
+            about.Revision = 0;
 
-            about.Name = "ScrobblerBrainz";
-            about.Description = "A scrobbler for ListenBrainz service, version " + about.VersionMajor + "." + about.VersionMinor + "." + about.Revision;
-            about.Author = "karaluh";
+            about.Name = "ScrobblerBrainz+";
+            about.Description = "A scrobbler for ListenBrainz and compatible servers (Koito, Maloja, multi-scrobbler), version " + about.VersionMajor + "." + about.VersionMinor + "." + about.Revision;
+            about.Author = "fexofenadine, based on ScrobblerBrainz by karaluh";
             about.TargetApplication = "";   //  the name of a Plugin Storage device or panel header for a dockable panel
             about.Type = PluginType.General;
 
             about.MinInterfaceVersion = 30;
             about.MinApiRevision = 40;
             about.ReceiveNotifications = (ReceiveNotificationFlags.PlayerEvents | ReceiveNotificationFlags.TagEvents);
-            about.ConfigurationPanelHeight = 30;   // height in pixels that musicbee should reserve in a panel for config settings. When set, a handle to an empty panel will be passed to the Configure function
+            about.ConfigurationPanelHeight = ConfigPanelHeight();   // height in pixels that musicbee should reserve in a panel for config settings. When set, a handle to an empty panel will be passed to the Configure function
+
+            UpgradeSettings();
 
             // Migrate the old config to XML if it exists
             if (System.IO.File.Exists(String.Concat(mbApiInterface.Setting_GetPersistentStoragePath(), settingsSubfolder, settingsFile)))
@@ -69,6 +72,7 @@ namespace MusicBeePlugin
 
             // Read the user token from settings.
             userToken = Properties.Settings.Default.userToken;
+            LoadPlusSettings();
 
             return about;
         }
@@ -83,23 +87,8 @@ namespace MusicBeePlugin
             if (panelHandle != IntPtr.Zero)
             {
                 Panel configPanel = (Panel)Panel.FromHandle(panelHandle);
-                Label userTokenLabel = new Label();
-                userTokenLabel.AutoSize = true;
-                userTokenLabel.Location = new Point(0, 4);
-                userTokenLabel.Text = "ListenBrainz user token:";
-                userTokenTextBox = new System.Windows.Forms.TextBox();
-                userTokenTextBox.Location = new Point(userTokenLabel.Width + 35, 0);
-                userTokenTextBox.MaxLength = 36;
-                userTokenTextBox.Width = 300;
-                userTokenTextBox.BackColor = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                                        ElementState.ElementStateDefault,
-                                                                                                        ElementComponent.ComponentBackground));
-                userTokenTextBox.ForeColor = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                                        ElementState.ElementStateDefault,
-                                                                                                        ElementComponent.ComponentForeground));
-                userTokenTextBox.BorderStyle = BorderStyle.FixedSingle;
-                userTokenTextBox.Text = userToken;
-                configPanel.Controls.AddRange(new Control[] { userTokenLabel, userTokenTextBox });
+                //server url, token and the other settings, see ScrobblerBrainzPlus.cs
+                BuildConfigPanel(configPanel);
             }
             return false;
         }
@@ -113,6 +102,7 @@ namespace MusicBeePlugin
 
             // Save the user token in the XML.
             Properties.Settings.Default.userToken = userToken;
+            SavePlusSettings();
             Properties.Settings.Default.Save();
         }
 
@@ -136,15 +126,16 @@ namespace MusicBeePlugin
             // Prepare the HTTP client instance for later.
             HttpClient httpClient = new HttpClient();
             httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", userToken); // Set the authorization headers.
+            httpClient.Timeout = TimeSpan.FromSeconds(requestTimeoutSeconds);
             System.Threading.Tasks.Task<HttpResponseMessage> submitListenResponse;
 
             void SubmitScrobble(string json) // Shared function for submitting JSON scrobbles.
             {
-                for (int i = 0; i < 5; i++) // In case of temporary errors do up to 5 retries.
+                for (int i = 0; i < retryCount; i++) // In case of temporary errors do up to retryCount retries.
                 {
                     try
                     {
-                        submitListenResponse = httpClient.PostAsync("https://api.listenbrainz.org/1/submit-listens", new StringContent(json, Encoding.UTF8, "application/json"));
+                        submitListenResponse = httpClient.PostAsync(SubmitUrl(), new StringContent(json, Encoding.UTF8, "application/json"));
                         if (submitListenResponse.Result.IsSuccessStatusCode) // If the scrobble succeedes, exit the loop.
                         {
                             break;
@@ -154,12 +145,15 @@ namespace MusicBeePlugin
                             // Log the timestamp, the failed scrobble and the error message in the error file.
                             string errorTimestamp = DateTime.Now.ToString();
 
-                            // Create the folder where the error log will be stored.
-                            Directory.CreateDirectory(String.Concat(dataPath, settingsSubfolder));
-                            System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
-                                                                                                        + json + Environment.NewLine);
-                            System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
-                                                                                                        + submitListenResponse.Result.Content.ReadAsStringAsync().Result + Environment.NewLine);
+                            if (errorLog)
+                            {
+                                // Create the folder where the error log will be stored.
+                                Directory.CreateDirectory(String.Concat(dataPath, settingsSubfolder));
+                                System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
+                                                                                                            + json + Environment.NewLine);
+                                System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
+                                                                                                            + submitListenResponse.Result.Content.ReadAsStringAsync().Result + Environment.NewLine);
+                            }
 
                             if (json.Contains("\"listen_type\": \"single\"")) // Only execute if the listen type is single, no need to save playing_now attempts.
                             {
@@ -172,7 +166,7 @@ namespace MusicBeePlugin
                                 }
 
                                 // If this is the last retry save the scrobble.
-                                if (i == 4)
+                                if (i == retryCount - 1)
                                 {
                                     SaveScrobble(timestamp.ToUnixTimeSeconds().ToString(), json);
                                 }
@@ -193,6 +187,10 @@ namespace MusicBeePlugin
             string GenerateMbidJson()
             {
                 string mbidJson = "";
+                if (!sendMbids)
+                {
+                    return mbidJson;
+                }
                 var file = TagLib.File.Create(mbApiInterface.NowPlaying_GetFileUrl());
                 string[] trackArtistMbids = new string[0];
 
@@ -267,7 +265,7 @@ namespace MusicBeePlugin
                             {
                                 try
                                 {
-                                    submitListenResponse = httpClient.PostAsync("https://api.listenbrainz.org/1/submit-listens", new StringContent(System.IO.File.ReadAllText(offlineScrobbles[i]), Encoding.UTF8, "application/json"));
+                                    submitListenResponse = httpClient.PostAsync(SubmitUrl(), new StringContent(System.IO.File.ReadAllText(offlineScrobbles[i]), Encoding.UTF8, "application/json"));
                                     if (submitListenResponse.Result.IsSuccessStatusCode) // If the re-scrobble succeedes, remove the file.
                                     {
                                         try
@@ -312,12 +310,12 @@ namespace MusicBeePlugin
                     previousPlaycount = mbApiInterface.NowPlaying_GetFileProperty(FilePropertyType.PlayCount);
 
                     // Prepare the scrobble.
-                    if (!String.IsNullOrEmpty(userToken))
+                    if (!String.IsNullOrEmpty(userToken) && sendNowPlaying)
                     {
                         string nowPlayingJson = "{\"listen_type\": \"playing_now\", \"payload\": [ { \"track_metadata\": {\"artist_name\": \""
                                                   + artist + "\", \"track_name\": \"" + track + "\", \"release_name\": \"" + release
                                                   + "\", \"additional_info\": {" + GenerateMbidJson() + "\"duration_ms\":" + duration_ms + "," +
-                                                  "\"media_player\": \"MusicBee\", \"submission_client\": \"ScrobblerBrainz\"} } } ] }"; // Set the scrobble JSON.
+                                                  "\"media_player\": \"MusicBee\", " + SubmissionClientJson() + "} } } ] }"; // Set the scrobble JSON.
                         SubmitScrobble(nowPlayingJson);
                     }
 
@@ -325,14 +323,15 @@ namespace MusicBeePlugin
 
                 case NotificationType.PlayCountersChanged: // This is emitted each time either a play count OR a skip count increases.
                     // Scrobble the track but only if the user token is configured and the song wasn't skipped.
-                    if (!String.IsNullOrEmpty(userToken) && !(previousPlaycount == mbApiInterface.Library_GetFileProperty(sourceFileUrl, FilePropertyType.PlayCount)))
+                    if (!String.IsNullOrEmpty(userToken) && !(previousPlaycount == mbApiInterface.Library_GetFileProperty(sourceFileUrl, FilePropertyType.PlayCount))
+                        && LongEnoughToScrobble())
                     {
                         // Prepare the scrobble.
                         string submitListenJson = "{\"listen_type\": \"single\", \"payload\": [ { \"listened_at\": "
                                                   + timestamp.ToUnixTimeSeconds() + ",\"track_metadata\": {\"artist_name\": \""
                                                   + artist + "\", \"track_name\": \"" + track + "\", \"release_name\": \"" + release
                                                   + "\", \"additional_info\": {" + GenerateMbidJson() + "\"duration_ms\":" + duration_ms + "," +
-                                                  "\"media_player\": \"MusicBee\", \"submission_client\": \"ScrobblerBrainz\"} } } ] }"; // Set the scrobble JSON.
+                                                  "\"media_player\": \"MusicBee\", " + SubmissionClientJson() + "} } } ] }"; // Set the scrobble JSON.
 
                         SubmitScrobble(submitListenJson);
                     }
@@ -342,6 +341,11 @@ namespace MusicBeePlugin
 
         public void SaveScrobble(string timestamp, string json)
         {
+            if (!offlineCache)
+            {
+                return;
+            }
+
             // Create the folder where offline scrobbles will be stored.
             string dataPath = mbApiInterface.Setting_GetPersistentStoragePath();
             Directory.CreateDirectory(String.Concat(dataPath, settingsSubfolder, "scrobbles"));
