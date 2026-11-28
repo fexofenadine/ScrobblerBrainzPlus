@@ -142,5 +142,41 @@ namespace ScrobblerBrainzPlus.Properties {
                 this["settingsUpgraded"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("False")]
+        public bool syncPlayCountsOnStartup {
+            get {
+                return ((bool)(this["syncPlayCountsOnStartup"]));
+            }
+            set {
+                this["syncPlayCountsOnStartup"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("0")]
+        public int playCountSyncMode {
+            get {
+                return ((int)(this["playCountSyncMode"]));
+            }
+            set {
+                this["playCountSyncMode"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("0")]
+        public int playCountDuplicates {
+            get {
+                return ((int)(this["playCountDuplicates"]));
+            }
+            set {
+                this["playCountDuplicates"] = value;
+            }
+        }
     }
 }

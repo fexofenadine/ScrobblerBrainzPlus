@@ -43,8 +43,8 @@ namespace MusicBeePlugin
 
             // Plugin version:
             about.VersionMajor = 2;
-            about.VersionMinor = 1;
-            about.Revision = 0;
+            about.VersionMinor = 2;
+            about.Revision = 1;
 
             about.Name = "ScrobblerBrainz+";
             about.Description = "A scrobbler for ListenBrainz and compatible servers (Koito, Maloja, multi-scrobbler), version " + about.VersionMajor + "." + about.VersionMinor + "." + about.Revision;
@@ -73,6 +73,7 @@ namespace MusicBeePlugin
             // Read the user token from settings.
             userToken = Properties.Settings.Default.userToken;
             LoadPlusSettings();
+            AddPlayCountMenus();
 
             return about;
         }
@@ -290,6 +291,12 @@ namespace MusicBeePlugin
                         // Do nothing, there's just nothing to re-scrobble.
                     }
 
+                    //after the re-scrobbles so the server's counts include them
+                    if (syncPlayCountsOnStartup && !String.IsNullOrEmpty(userToken))
+                    {
+                        StartPlayCountSync(null, false);
+                    }
+
                     //switch (mbApiInterface.Player_GetPlayState())
                     //{
                     //    case PlayState.Playing:
@@ -322,6 +329,11 @@ namespace MusicBeePlugin
                     break;
 
                 case NotificationType.PlayCountersChanged: // This is emitted each time either a play count OR a skip count increases.
+                    //ignore play counts written by the play count sync
+                    if (IsSyncWrite(sourceFileUrl))
+                    {
+                        break;
+                    }
                     // Scrobble the track but only if the user token is configured and the song wasn't skipped.
                     if (!String.IsNullOrEmpty(userToken) && !(previousPlaycount == mbApiInterface.Library_GetFileProperty(sourceFileUrl, FilePropertyType.PlayCount))
                         && LongEnoughToScrobble())

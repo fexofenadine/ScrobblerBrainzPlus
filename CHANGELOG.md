@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.2.1
+28/11/2026
+
+Includes the play count sync developed as 2.2.0, which wasn't released on its own.
+
+### Added
+- Play count sync from ListenBrainz (all-time recording statistics) or Koito (its web API) into MusicBee's library.
+- Settings to sync when MusicBee starts (off by default), to only raise or to mirror play counts (only raise by default), and for tracks in several albums (update the first copy by default, or all copies, or skip them).
+- *Tools->ScrobblerBrainz+: Sync play counts* (recent listens) and *Tools->ScrobblerBrainz+: Full play count resync*.
+- Track right-click menu entries to sync just the selected tracks, or recent listens for the whole library.
+- Hotkey-assignable commands for all three syncs.
+- Progress and a summary of updated play counts in MusicBee's status bar, with how long the server and library steps took.
+- A cached index of library titles, artists and albums, so syncs after the first only re-read files MusicBee reports as added or changed.
+- Incremental Koito syncs that only fetch tracks played since the last sync.
+- Selected-track syncs on Koito that look up just those tracks with its search, instead of fetching every play count.
+- The plugin version and a link to the GitHub page in the settings.
+
+### Changed
+- Play count changes made by the sync are never scrobbled.
+
 ## 2.1.0
 28/11/2026
 

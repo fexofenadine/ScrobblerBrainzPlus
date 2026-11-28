@@ -8,6 +8,7 @@ ScrobblerBrainz+ is a fork of [ScrobblerBrainz](https://github.com/karaluh/Scrob
 1. No 36-character limit on the user token, so longer API keys (e.g. Koito's) fit.
 1. A **Test** button that checks the token against the server before you save.
 1. Optional settings for "now playing" updates, MusicBrainz IDs, a minimum track length, retries, the request timeout, the offline cache and the error log. Every default matches the original plug-in's behaviour.
+1. Play count sync from ListenBrainz or Koito into MusicBee, when MusicBee starts or on demand (see [Play count sync](#play-count-sync)).
 1. Settings are kept when MusicBee updates.
 1. Listens are submitted with `submission_client` set to `ScrobblerBrainz+`, plus its version.
 1. Requires .NET Framework 4.8.1 (the original targets 4.6.2).
@@ -16,7 +17,7 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
 
 # Restrictions
 1. Scrobbles tracks shorter than 30 s by default (the Last.fm scrobbler doesn't). Set **Minimum track length** to 30 to match Last.fm.
-1. No loved tracks/playcount sync.
+1. No loved tracks sync. Play counts are only synced from the server into MusicBee, and only from ListenBrainz and Koito.
 1. Doesn't scrobble tracks played on portable devices.
 1. No feature to disable podcast scrobbling.
 
@@ -59,7 +60,34 @@ The server URL is the base of the ListenBrainz API, i.e. the part before `submit
 | Send "now playing" updates | On | Sends a `playing_now` listen when a track starts. |
 | Send MusicBrainz IDs from file tags | On | Adds recording, release, release group and artist MBIDs from the file's tags. |
 | Save failed scrobbles and re-send them at startup | On | Failed scrobbles go to the `ScrobblerBrainzPlus\scrobbles` folder in MusicBee's data folder (usually `%APPDATA%\MusicBee\`) and are re-sent the next time MusicBee starts. When off, failed scrobbles are dropped, but any already saved are still re-sent. |
-| Write failed submissions to error.log | On | Logs failed submissions and the server's reply to `ScrobblerBrainzPlus\error.log` in the same folder. |
+| Write failed submissions to error.log | On | Logs failed submissions and the server's reply to `ScrobblerBrainzPlus\error.log` in the same folder. Failed play count syncs are logged there too. |
+| Sync play counts from the server when MusicBee starts | Off | Runs the [play count sync](#play-count-sync) in the background each time MusicBee starts. |
+| When play counts differ | Only raise MusicBee's count | *Only raise* changes a play count only when the server's is higher. *Mirror* sets it to the server's count, even if that's lower. |
+| Tracks in several albums | Update the first copy | What to do when a server track matches several files and the album can't tell them apart: update the first copy found, update all copies, or skip them. |
+
+The bottom of the settings shows the plugin's version and a link to this page.
+
+## Play count sync
+ScrobblerBrainz+ can copy play counts from the server into MusicBee's library, so plays from your other devices and players show up in MusicBee.
+
+- **When:**
+  - When MusicBee starts, if enabled in the settings.
+  - From *ScrobblerBrainz+: Sync play counts*, in the Tools menu and the track right-click menu. This syncs the whole library from recent listens.
+  - From *Tools->ScrobblerBrainz+: Full play count resync*, which re-checks every play count on the server rather than only recently played tracks.
+  - By right-clicking tracks and choosing *ScrobblerBrainz+: Sync play counts of selected tracks*, which checks and updates just those tracks.
+  - All three can be given hotkeys under *Edit->Edit Preferences->Hotkeys*.
+- **Progress:** the sync runs in the background and reports in MusicBee's status bar. It finishes with a summary such as *ScrobblerBrainz+: 214 play counts updated, 1830 unchanged, 37 server tracks not in the library (server 2.1 s, library 0.4 s)*.
+- **Speed:**
+  - **The first sync reads the title, artist and album of every file in your library**, which takes a while for a large library. These are cached in `ScrobblerBrainzPlus\library-index.dat` in MusicBee's data folder. Later syncs only re-read files MusicBee reports as added or changed, and deleting the file just makes the next sync read everything again.
+  - With Koito, syncs after the first only fetch tracks played since the last sync.
+- **Servers:**
+  - **ListenBrainz** uses your all-time recording statistics. ListenBrainz recalculates these periodically rather than live, so recent plays can take a day or so to appear. Each sync fetches all of them, 1,000 per request.
+  - **Koito** uses its own web API with the same API key, and is up to date. If more than 300 tracks have been played since the last sync, one full fetch is used instead. Selected tracks are looked up with Koito's search, a couple of quick requests per track, unless more than 100 different titles are selected.
+  - Maloja and multi-scrobbler aren't supported.
+- **Matching:** server tracks are matched to library files by title and artist, ignoring case, accents and spacing. Any one of a track's artists is enough, so *A feat. B* matches a file tagged *A; B*. When several files match, the album decides, and then the *Tracks in several albums* setting.
+- **Only matched files change.** Files the server has no plays for are never touched, even when mirroring.
+- **Play counts only.** The sync changes MusicBee's library play counts and doesn't scrobble anything.
+- **Don't combine it with MusicBee's own Last.fm play count sync.** The two would keep overwriting each other's counts.
 
 # Notes
 1. **Don't double scrobble.** Disable the original ScrobblerBrainz, and MusicBee's own Last.fm scrobbling if it also feeds the same server, before enabling ScrobblerBrainz+.

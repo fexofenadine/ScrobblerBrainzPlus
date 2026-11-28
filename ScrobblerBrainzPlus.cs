@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
@@ -15,6 +16,7 @@ namespace MusicBeePlugin
     {
         public const string defaultServerUrl = "https://api.listenbrainz.org/1/";
         public const string clientName = "ScrobblerBrainz+";
+        public const string projectUrl = "https://github.com/fexofenadine/ScrobblerBrainzPlus";
 
         //setting limits
         const int minTrackLengthMax = 3600;
@@ -42,9 +44,12 @@ namespace MusicBeePlugin
         CheckBox sendMbidsCheckBox;
         CheckBox offlineCacheCheckBox;
         CheckBox errorLogCheckBox;
+        CheckBox syncOnStartupCheckBox;
+        ComboBox syncModeComboBox;
+        ComboBox duplicatesComboBox;
         Button testButton;
 
-        const int configRowCount = 9;
+        const int configRowCount = 13;
 
         //carry settings over from the previous musicbee version's user.config
         void UpgradeSettings()
@@ -75,6 +80,7 @@ namespace MusicBeePlugin
             requestTimeoutSeconds = Clamp(s.requestTimeoutSeconds, requestTimeoutMin, requestTimeoutMax);
             offlineCache = s.offlineCache;
             errorLog = s.errorLog;
+            LoadPlayCountSettings();
         }
 
         static int Clamp(int value, int min, int max)
@@ -203,6 +209,19 @@ namespace MusicBeePlugin
             return textBox;
         }
 
+        ComboBox NewComboBox(string[] items, int selectedIndex, Font font, int gap)
+        {
+            ComboBox comboBox = new ComboBox();
+            comboBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            comboBox.FlatStyle = FlatStyle.Flat;
+            StyleInput(comboBox);
+            comboBox.Items.AddRange(items);
+            comboBox.SelectedIndex = Clamp(selectedIndex, 0, items.Length - 1);
+            int widest = items.Max(item => TextRenderer.MeasureText(item, font).Width);
+            comboBox.Width = widest + SystemInformation.VerticalScrollBarWidth + gap * 2;
+            return comboBox;
+        }
+
         CheckBox NewCheckBox(string text, bool isChecked)
         {
             CheckBox checkBox = new CheckBox();
@@ -230,6 +249,11 @@ namespace MusicBeePlugin
             sendMbidsCheckBox = NewCheckBox("Send MusicBrainz IDs from file tags", sendMbids);
             offlineCacheCheckBox = NewCheckBox("Save failed scrobbles and re-send them at startup", offlineCache);
             errorLogCheckBox = NewCheckBox("Write failed submissions to error.log", errorLog);
+            syncOnStartupCheckBox = NewCheckBox("Sync play counts from the server when MusicBee starts", syncPlayCountsOnStartup);
+            syncModeComboBox = NewComboBox(new[] { "Only raise MusicBee's count", "Mirror the server's count" },
+                                           playCountSyncMode, configPanel.Font, gap);
+            duplicatesComboBox = NewComboBox(new[] { "Update the first copy", "Update all copies", "Skip them" },
+                                             playCountDuplicates, configPanel.Font, gap);
 
             testButton = new Button();
             testButton.Text = "Test";
@@ -253,6 +277,10 @@ namespace MusicBeePlugin
                 new KeyValuePair<string, Control[]>(null, new Control[] { sendMbidsCheckBox }),
                 new KeyValuePair<string, Control[]>(null, new Control[] { offlineCacheCheckBox }),
                 new KeyValuePair<string, Control[]>(null, new Control[] { errorLogCheckBox }),
+                new KeyValuePair<string, Control[]>(null, new Control[] { syncOnStartupCheckBox }),
+                new KeyValuePair<string, Control[]>("When play counts differ:", new Control[] { syncModeComboBox }),
+                new KeyValuePair<string, Control[]>("Tracks in several albums:", new Control[] { duplicatesComboBox }),
+                new KeyValuePair<string, Control[]>("Version:", new Control[] { NewHint(ClientVersion()), NewProjectLink() }),
             };
 
             //add everything first so labels pick up the panel font before measuring
@@ -296,6 +324,33 @@ namespace MusicBeePlugin
             }
         }
 
+        //link to the github page, in the skin's text colour so it stays readable on dark skins
+        LinkLabel NewProjectLink()
+        {
+            LinkLabel link = new LinkLabel();
+            link.AutoSize = true;
+            link.Text = projectUrl.Replace("https://", "");
+            link.LinkBehavior = LinkBehavior.AlwaysUnderline;
+            Color colour = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
+                                                                                     ElementState.ElementStateDefault,
+                                                                                     ElementComponent.ComponentForeground));
+            link.LinkColor = colour;
+            link.ActiveLinkColor = colour;
+            link.VisitedLinkColor = colour;
+            link.LinkClicked += (sender, e) =>
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(projectUrl);
+                }
+                catch
+                {
+                    //no default browser
+                }
+            };
+            return link;
+        }
+
         Label NewHint(string text)
         {
             Label hint = new Label();
@@ -333,8 +388,14 @@ namespace MusicBeePlugin
             sendMbids = sendMbidsCheckBox.Checked;
             offlineCache = offlineCacheCheckBox.Checked;
             errorLog = errorLogCheckBox.Checked;
+            syncPlayCountsOnStartup = syncOnStartupCheckBox.Checked;
+            playCountSyncMode = syncModeComboBox.SelectedIndex;
+            playCountDuplicates = duplicatesComboBox.SelectedIndex;
 
             Properties.Settings s = Properties.Settings.Default;
+            s.syncPlayCountsOnStartup = syncPlayCountsOnStartup;
+            s.playCountSyncMode = playCountSyncMode;
+            s.playCountDuplicates = playCountDuplicates;
             s.serverUrl = serverUrl;
             s.sendNowPlaying = sendNowPlaying;
             s.sendMbids = sendMbids;
