@@ -2,9 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Properties = ScrobblerBrainzPlus.Properties;
@@ -186,14 +186,18 @@ namespace MusicBeePlugin
             return ConfigRowHeight(PanelFont(), DpiScale(null)) * configRowCount;
         }
 
+        //colour of the skin's input controls, as used for upstream's token box
+        Color SkinColour(ElementComponent component)
+        {
+            return Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
+                                                                             ElementState.ElementStateDefault,
+                                                                             component));
+        }
+
         void StyleInput(Control control)
         {
-            control.BackColor = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                          ElementState.ElementStateDefault,
-                                                                                          ElementComponent.ComponentBackground));
-            control.ForeColor = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                          ElementState.ElementStateDefault,
-                                                                                          ElementComponent.ComponentForeground));
+            control.BackColor = SkinColour(ElementComponent.ComponentBackground);
+            control.ForeColor = SkinColour(ElementComponent.ComponentForeground);
             if (control is TextBox)
             {
                 ((TextBox)control).BorderStyle = BorderStyle.FixedSingle;
@@ -260,9 +264,7 @@ namespace MusicBeePlugin
             testButton.AutoSize = true;
             testButton.FlatStyle = FlatStyle.Flat;
             StyleInput(testButton);
-            testButton.FlatAppearance.BorderColor = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                                               ElementState.ElementStateDefault,
-                                                                                                               ElementComponent.ComponentBorder));
+            testButton.FlatAppearance.BorderColor = SkinColour(ElementComponent.ComponentBorder);
             testButton.Click += TestButton_Click;
 
             //each row is a label (or null) and its controls, laid out left to right
@@ -331,9 +333,7 @@ namespace MusicBeePlugin
             link.AutoSize = true;
             link.Text = projectUrl.Replace("https://", "");
             link.LinkBehavior = LinkBehavior.AlwaysUnderline;
-            Color colour = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(SkinElement.SkinInputControl,
-                                                                                     ElementState.ElementStateDefault,
-                                                                                     ElementComponent.ComponentForeground));
+            Color colour = SkinColour(ElementComponent.ComponentForeground);
             link.LinkColor = colour;
             link.ActiveLinkColor = colour;
             link.VisitedLinkColor = colour;
@@ -450,60 +450,106 @@ namespace MusicBeePlugin
             }
             timeout = Clamp(timeout, requestTimeoutMin, requestTimeoutMax);
 
-            string validateUrl = BaseUrl(url) + "validate-token";
+            string baseUrl = BaseUrl(url);
             testButton.Enabled = false;
-            Task.Run(() => ValidateToken(validateUrl, token, timeout)).ContinueWith(t =>
+            Task.Run(() =>
+            {
+                using (HttpClient client = NewClient(token, timeout))
+                {
+                    return CheckToken(client, baseUrl);
+                }
+            }).ContinueWith(t =>
             {
                 //the preferences window may have closed while waiting
                 if (!testButton.IsDisposed)
                 {
                     testButton.Enabled = true;
                 }
-                MessageBox.Show(t.Result.Item2, about.Name, MessageBoxButtons.OK,
-                                t.Result.Item1 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                TokenCheck check = t.Result;
+                string message;
+                switch (check.Result)
+                {
+                    case TokenResult.Valid:
+                        message = "The token is valid" + (String.IsNullOrEmpty(check.UserName) ? "" : " for user " + check.UserName) + ".";
+                        break;
+                    case TokenResult.Rejected:
+                        message = "The server rejected the token (HTTP " + (int)check.Status + ").";
+                        break;
+                    case TokenResult.NotListenBrainz:
+                        message = "The server answered HTTP " + (int)check.Status + " but that doesn't look like a ListenBrainz API. Check the server URL."
+                                  + Environment.NewLine + baseUrl + "validate-token";
+                        break;
+                    default:
+                        string hint = check.Error.IndexOf("trust", StringComparison.OrdinalIgnoreCase) >= 0
+                                      || check.Error.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0
+                                      ? Environment.NewLine + Environment.NewLine + "If the server uses a private certificate authority, add its root certificate to Windows' Trusted Root Certification Authorities store."
+                                      : "";
+                        message = "Couldn't reach the server: " + check.Error + hint + Environment.NewLine + baseUrl + "validate-token";
+                        break;
+                }
+                MessageBox.Show(message, about.Name, MessageBoxButtons.OK,
+                                check.Result == TokenResult.Valid ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
-        static Tuple<bool, string> ValidateToken(string validateUrl, string token, int timeoutSeconds)
+        static HttpClient NewClient(string token, int timeoutSeconds)
         {
+            HttpClient client = new HttpClient();
+            client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", token);
+            return client;
+        }
+
+        enum TokenResult { Valid, Rejected, NotListenBrainz, Unreachable }
+
+        class TokenCheck
+        {
+            public TokenResult Result;
+            public HttpStatusCode Status;
+            public string UserName;
+            public string Error;
+        }
+
+        //asks the server's validate-token endpoint about the client's token, used by the test button and the play count sync
+        static TokenCheck CheckToken(HttpClient client, string baseUrl)
+        {
+            TokenCheck check = new TokenCheck();
             try
             {
-                using (HttpClient client = new HttpClient())
+                string error;
+                Dictionary<string, object> reply = GetJson(client, baseUrl + "validate-token", out check.Status, out error);
+                //listenbrainz answers 200 with "valid": false, koito answers 401
+                if ((int)check.Status == 401 || (int)check.Status == 403
+                    || (reply != null && reply.ContainsKey("valid") && !Convert.ToBoolean(reply["valid"])))
                 {
-                    client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", token);
-                    HttpResponseMessage response = client.GetAsync(validateUrl).Result;
-                    string body = response.Content.ReadAsStringAsync().Result;
-
-                    if (response.IsSuccessStatusCode && Regex.IsMatch(body, "\"valid\"\\s*:\\s*true"))
-                    {
-                        Match user = Regex.Match(body, "\"user_name\"\\s*:\\s*\"([^\"]*)\"");
-                        return Tuple.Create(true, "The token is valid" + (user.Success ? " for user " + user.Groups[1].Value : "") + ".");
-                    }
-                    //listenbrainz answers 200 with "valid": false, koito answers 401
-                    if ((int)response.StatusCode == 401 || Regex.IsMatch(body, "\"valid\"\\s*:\\s*false"))
-                    {
-                        return Tuple.Create(false, "The server rejected the token (HTTP " + (int)response.StatusCode + ").");
-                    }
-                    return Tuple.Create(false, "The server answered HTTP " + (int)response.StatusCode + " " + response.ReasonPhrase
-                                               + " but that doesn't look like a ListenBrainz API. Check the server URL."
-                                               + Environment.NewLine + validateUrl);
+                    check.Result = TokenResult.Rejected;
+                }
+                else if (reply != null && reply.ContainsKey("valid"))
+                {
+                    check.Result = TokenResult.Valid;
+                    check.UserName = JsonString(reply, "user_name");
+                }
+                else
+                {
+                    check.Result = TokenResult.NotListenBrainz;
                 }
             }
             catch (Exception ex)
             {
-                Exception inner = ex;
-                while (inner.InnerException != null)
-                {
-                    inner = inner.InnerException;
-                }
-                string message = inner is TaskCanceledException ? "The request timed out." : inner.Message;
-                string hint = message.IndexOf("trust", StringComparison.OrdinalIgnoreCase) >= 0
-                              || message.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0
-                              ? Environment.NewLine + Environment.NewLine + "If the server uses a private certificate authority, add its root certificate to Windows' Trusted Root Certification Authorities store."
-                              : "";
-                return Tuple.Create(false, "Couldn't reach the server: " + message + hint + Environment.NewLine + validateUrl);
+                check.Result = TokenResult.Unreachable;
+                check.Error = InnermostMessage(ex);
             }
+            return check;
+        }
+
+        //the message of the exception that actually went wrong, under the task and http wrappers
+        static string InnermostMessage(Exception ex)
+        {
+            while (ex.InnerException != null)
+            {
+                ex = ex.InnerException;
+            }
+            return ex is TaskCanceledException ? "the request timed out" : ex.Message;
         }
     }
 }

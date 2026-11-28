@@ -50,6 +50,10 @@ The server URL is the base of the ListenBrainz API, i.e. the part before `submit
 | multi-scrobbler | `http://<host>:9078/1/` |
 
 ## Settings
+The plugin's settings in *Edit->Edit Preferences->Plugins*, set up for a Koito server (server name and API key hidden):
+
+![ScrobblerBrainz+ settings](docs/settings.png)
+
 | Setting | Default | What it does |
 |---|---|---|
 | Server URL | `https://api.listenbrainz.org/1/` | Where listens are sent. Leaving it blank also means ListenBrainz. |

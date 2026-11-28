@@ -7,7 +7,6 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -47,6 +46,9 @@ namespace MusicBeePlugin
         //beyond this many selected titles one full fetch is quicker than a search per title
         const int selectedSearchLimit = 100;
 
+        const string unsupportedServerMessage = "this server doesn't provide play counts (only ListenBrainz and Koito are supported)";
+        const string rejectedTokenMessage = "the server rejected the token";
+
         static int syncRunning = 0;
 
         //play counts this plugin wrote, so the resulting PlayCountersChanged isn't scrobbled
@@ -57,6 +59,13 @@ namespace MusicBeePlugin
         {
             public string Title;
             public string Credit;
+            string normalisedCredit;
+
+            //normalised once, it's compared against every candidate file
+            public string NormalisedCredit
+            {
+                get { return normalisedCredit ?? (normalisedCredit = Normalise(Credit)); }
+            }
             public List<string> Artists = new List<string>();
             public string Album;
             public long AlbumId;
@@ -165,10 +174,8 @@ namespace MusicBeePlugin
             List<ServerTrack> serverTracks = null;
             bool incremental = false;
             string error = null;
-            using (HttpClient client = new HttpClient())
+            using (HttpClient client = NewClient(token, timeout))
             {
-                client.Timeout = TimeSpan.FromSeconds(timeout);
-                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", token);
 
                 string koitoRoot = KoitoRoot(baseUrl);
                 HashSet<string> selectedTitles = null;
@@ -363,21 +370,25 @@ namespace MusicBeePlugin
 
         List<ServerTrack> FetchListenBrainzPlayCounts(HttpClient client, string baseUrl, out string error)
         {
+            error = null;
             HttpStatusCode status;
-            Dictionary<string, object> validation = GetJson(client, baseUrl + "validate-token", out status, out error);
-            if (status == HttpStatusCode.NotFound)
+            TokenCheck check = CheckToken(client, baseUrl);
+            string user = check.UserName;
+            switch (check.Result)
             {
-                error = "this server doesn't provide play counts (only ListenBrainz and Koito are supported)";
-                return null;
+                case TokenResult.Unreachable:
+                    error = check.Error;
+                    return null;
+                case TokenResult.NotListenBrainz:
+                    error = unsupportedServerMessage;
+                    return null;
+                case TokenResult.Rejected:
+                    error = rejectedTokenMessage;
+                    return null;
             }
-            if (validation == null)
+            if (String.IsNullOrEmpty(user))
             {
-                return null;
-            }
-            string user = JsonString(validation, "user_name");
-            if (!(validation.ContainsKey("valid") && Convert.ToBoolean(validation["valid"])) || String.IsNullOrEmpty(user))
-            {
-                error = "the server rejected the token";
+                error = "the server didn't say which user the token belongs to";
                 return null;
             }
 
@@ -400,7 +411,7 @@ namespace MusicBeePlugin
                 }
                 if (status == HttpStatusCode.NotFound)
                 {
-                    error = "this server doesn't provide play counts (only ListenBrainz and Koito are supported)";
+                    error = unsupportedServerMessage;
                     return null;
                 }
                 if (response == null)
@@ -448,7 +459,7 @@ namespace MusicBeePlugin
                                                                       + koitoPageSize + "&page=" + page, out status, out error);
                 if (status == HttpStatusCode.NotFound)
                 {
-                    error = "this server doesn't provide play counts (only ListenBrainz and Koito are supported)";
+                    error = unsupportedServerMessage;
                     return null;
                 }
                 if (response == null)
@@ -709,7 +720,7 @@ namespace MusicBeePlugin
 
             if ((int)status == 401 || (int)status == 403)
             {
-                error = "the server rejected the token";
+                error = rejectedTokenMessage;
                 return null;
             }
             if (status == HttpStatusCode.NoContent || !response.IsSuccessStatusCode)
@@ -931,7 +942,7 @@ namespace MusicBeePlugin
         //same credit, or any of the server's artists is one of the file's artists
         static bool ArtistMatches(LibraryTrack library, ServerTrack server)
         {
-            if (library.Artist.Length > 0 && library.Artist == Normalise(server.Credit))
+            if (library.Artist.Length > 0 && library.Artist == server.NormalisedCredit)
             {
                 return true;
             }
@@ -1032,24 +1043,13 @@ namespace MusicBeePlugin
             {
                 try
                 {
-                    string folder = String.Concat(mbApiInterface.Setting_GetPersistentStoragePath(), settingsSubfolder);
-                    Directory.CreateDirectory(folder);
-                    File.AppendAllText(folder + "error.log", DateTime.Now + " play count sync failed: " + error + Environment.NewLine);
+                    File.AppendAllText(DataFolder() + "error.log", DateTime.Now + " play count sync failed: " + error + Environment.NewLine);
                 }
                 catch
                 {
                     //logging is best effort
                 }
             }
-        }
-
-        static string InnermostMessage(Exception ex)
-        {
-            while (ex.InnerException != null)
-            {
-                ex = ex.InnerException;
-            }
-            return ex is System.Threading.Tasks.TaskCanceledException ? "the request timed out" : ex.Message;
         }
     }
 }

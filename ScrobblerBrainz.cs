@@ -44,7 +44,7 @@ namespace MusicBeePlugin
             // Plugin version:
             about.VersionMajor = 2;
             about.VersionMinor = 2;
-            about.Revision = 1;
+            about.Revision = 2;
 
             about.Name = "ScrobblerBrainz+";
             about.Description = "A scrobbler for ListenBrainz and compatible servers (Koito, Maloja, multi-scrobbler), version " + about.VersionMajor + "." + about.VersionMinor + "." + about.Revision;

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.2.2
+28/11/2026
+
+### Changed
+- Updated TagLib# to 2.3.0. Tracks with several artist MusicBrainz IDs in MP4 tags now send all of them, and MusicBrainz tags are read regardless of case.
+- Updated the GitHub Actions used to build and release to their Node 24 versions, and build artifacts are no longer zipped twice.
+- Tidied duplicated code: the Test button and the ListenBrainz play count sync share one token check, and error messages, skin colours and the data folder each have a single source.
+- Full play count syncs normalise each server track's artist credit once, instead of once per candidate file.
+- The README shows a screenshot of the settings.
+
+### Removed
+- Unused NuGet packages (Microsoft.Net.Http, Microsoft.Bcl, Microsoft.Bcl.Build), the unused x86 build configurations and leftover ClickOnce settings.
+- Upstream's unused logo images.
+
 ## 2.2.1
 28/11/2026
 
