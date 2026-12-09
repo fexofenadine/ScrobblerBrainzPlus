@@ -178,5 +178,41 @@ namespace ScrobblerBrainzPlus.Properties {
                 this["playCountDuplicates"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("False")]
+        public bool syncLovesOnStartup {
+            get {
+                return ((bool)(this["syncLovesOnStartup"]));
+            }
+            set {
+                this["syncLovesOnStartup"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("False")]
+        public bool sendLoves {
+            get {
+                return ((bool)(this["sendLoves"]));
+            }
+            set {
+                this["sendLoves"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("False")]
+        public bool clearLoves {
+            get {
+                return ((bool)(this["clearLoves"]));
+            }
+            set {
+                this["clearLoves"] = value;
+            }
+        }
     }
 }

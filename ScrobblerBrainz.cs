@@ -5,7 +5,6 @@ using System.Windows.Forms;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text;
 using System.Web;
 using TagLib;
@@ -43,8 +42,8 @@ namespace MusicBeePlugin
 
             // Plugin version:
             about.VersionMajor = 2;
-            about.VersionMinor = 2;
-            about.Revision = 2;
+            about.VersionMinor = 3;
+            about.Revision = 0;
 
             about.Name = "ScrobblerBrainz+";
             about.Description = "A scrobbler for ListenBrainz and compatible servers (Koito, Maloja, multi-scrobbler), version " + about.VersionMajor + "." + about.VersionMinor + "." + about.Revision;
@@ -55,7 +54,7 @@ namespace MusicBeePlugin
             about.MinInterfaceVersion = 30;
             about.MinApiRevision = 40;
             about.ReceiveNotifications = (ReceiveNotificationFlags.PlayerEvents | ReceiveNotificationFlags.TagEvents);
-            about.ConfigurationPanelHeight = ConfigPanelHeight();   // height in pixels that musicbee should reserve in a panel for config settings. When set, a handle to an empty panel will be passed to the Configure function
+            about.ConfigurationPanelHeight = 0;   //no inline panel, the settings open in their own dialog from the configure button
 
             UpgradeSettings();
 
@@ -74,37 +73,23 @@ namespace MusicBeePlugin
             userToken = Properties.Settings.Default.userToken;
             LoadPlusSettings();
             AddPlayCountMenus();
+            AddLovedMenus();
 
             return about;
         }
 
         public bool Configure(IntPtr panelHandle)
         {
-            // save any persistent settings in a sub-folder of this path
-            string dataPath = mbApiInterface.Setting_GetPersistentStoragePath();
-            // panelHandle will only be set if you set about.ConfigurationPanelHeight to a non-zero value
-            // keep in mind the panel width is scaled according to the font the user has selected
-            // if about.ConfigurationPanelHeight is set to 0, you can display your own popup window
-            if (panelHandle != IntPtr.Zero)
-            {
-                Panel configPanel = (Panel)Panel.FromHandle(panelHandle);
-                //server url, token and the other settings, see ScrobblerBrainzPlus.cs
-                BuildConfigPanel(configPanel);
-            }
+            //the panel height is 0, so musicbee passes no panel and the settings open in a dialog of their own
+            //the dialog saves its own settings when ok is clicked
+            ShowConfigDialog();
             return false;
         }
 
         // called by MusicBee when the user clicks Apply or Save in the MusicBee Preferences screen.
-        // its up to you to figure out whether anything has changed and needs updating
+        //nothing to do here, the settings dialog has already saved
         public void SaveSettings()
         {
-            // Update the user token in case it was changed by the user.
-            userToken = userTokenTextBox.Text;
-
-            // Save the user token in the XML.
-            Properties.Settings.Default.userToken = userToken;
-            SavePlusSettings();
-            Properties.Settings.Default.Save();
         }
 
         // MusicBee is closing the plugin (plugin is being disabled by user or MusicBee is shutting down)
@@ -124,11 +109,9 @@ namespace MusicBeePlugin
             // Get the MusicBee settings path for later.
             string dataPath = mbApiInterface.Setting_GetPersistentStoragePath();
 
-            // Prepare the HTTP client instance for later.
-            HttpClient httpClient = new HttpClient();
-            httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", userToken); // Set the authorization headers.
-            httpClient.Timeout = TimeSpan.FromSeconds(requestTimeoutSeconds);
-            System.Threading.Tasks.Task<HttpResponseMessage> submitListenResponse;
+            //api client for later, every request goes through one shared http client
+            ApiClient apiClient = new ApiClient(userToken, requestTimeoutSeconds);
+            HttpResponseMessage submitListenResponse;
 
             void SubmitScrobble(string json) // Shared function for submitting JSON scrobbles.
             {
@@ -136,8 +119,8 @@ namespace MusicBeePlugin
                 {
                     try
                     {
-                        submitListenResponse = httpClient.PostAsync(SubmitUrl(), new StringContent(json, Encoding.UTF8, "application/json"));
-                        if (submitListenResponse.Result.IsSuccessStatusCode) // If the scrobble succeedes, exit the loop.
+                        submitListenResponse = apiClient.PostJson(SubmitUrl(), json);
+                        if (submitListenResponse.IsSuccessStatusCode) // If the scrobble succeedes, exit the loop.
                         {
                             break;
                         }
@@ -153,13 +136,13 @@ namespace MusicBeePlugin
                                 System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
                                                                                                             + json + Environment.NewLine);
                                 System.IO.File.AppendAllText(String.Concat(dataPath, settingsSubfolder, "error.log"), errorTimestamp + " "
-                                                                                                            + submitListenResponse.Result.Content.ReadAsStringAsync().Result + Environment.NewLine);
+                                                                                                            + submitListenResponse.Content.ReadAsStringAsync().Result + Environment.NewLine);
                             }
 
                             if (json.Contains("\"listen_type\": \"single\"")) // Only execute if the listen type is single, no need to save playing_now attempts.
                             {
                                 // In case there's a problem with the scrobble JSON, the error is permanent so do not retry.
-                                if (submitListenResponse.Result.StatusCode.ToString() == "BadRequest")
+                                if (submitListenResponse.StatusCode.ToString() == "BadRequest")
                                 {
                                     // Save the scrobble to a file and exit the loop.
                                     SaveScrobble(timestamp.ToUnixTimeSeconds().ToString(), json);
@@ -266,8 +249,8 @@ namespace MusicBeePlugin
                             {
                                 try
                                 {
-                                    submitListenResponse = httpClient.PostAsync(SubmitUrl(), new StringContent(System.IO.File.ReadAllText(offlineScrobbles[i]), Encoding.UTF8, "application/json"));
-                                    if (submitListenResponse.Result.IsSuccessStatusCode) // If the re-scrobble succeedes, remove the file.
+                                    submitListenResponse = apiClient.PostJson(SubmitUrl(), System.IO.File.ReadAllText(offlineScrobbles[i]));
+                                    if (submitListenResponse.IsSuccessStatusCode) // If the re-scrobble succeedes, remove the file.
                                     {
                                         try
                                         {
@@ -296,6 +279,7 @@ namespace MusicBeePlugin
                     {
                         StartPlayCountSync(null, false);
                     }
+                    StartLovedStartup();
 
                     //switch (mbApiInterface.Player_GetPlayState())
                     //{
@@ -326,6 +310,14 @@ namespace MusicBeePlugin
                         SubmitScrobble(nowPlayingJson);
                     }
 
+                    break;
+
+                case NotificationType.RatingChanging: //remember the love before a change, so a changed love can be told from a changed rating
+                    LoveChanging(sourceFileUrl);
+                    break;
+
+                case NotificationType.RatingChanged: //send a changed love to the server, if that's turned on
+                    LoveChanged(sourceFileUrl);
                     break;
 
                 case NotificationType.PlayCountersChanged: // This is emitted each time either a play count OR a skip count increases.

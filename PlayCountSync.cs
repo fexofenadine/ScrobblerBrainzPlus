@@ -45,6 +45,8 @@ namespace MusicBeePlugin
         const int incrementalTrackLimit = 300;
         //beyond this many selected titles one full fetch is quicker than a search per title
         const int selectedSearchLimit = 100;
+        //koito's search keeps only its best 8 of the first 50 partial matches
+        const int koitoSearchResultCap = 8;
 
         const string unsupportedServerMessage = "this server doesn't provide play counts (only ListenBrainz and Koito are supported)";
         const string rejectedTokenMessage = "the server rejected the token";
@@ -174,187 +176,222 @@ namespace MusicBeePlugin
             List<ServerTrack> serverTracks = null;
             bool incremental = false;
             string error = null;
-            using (HttpClient client = NewClient(token, timeout))
-            {
+            ApiClient client = new ApiClient(token, timeout);
 
-                string koitoRoot = KoitoRoot(baseUrl);
-                HashSet<string> selectedTitles = null;
-                if (onlyFiles != null)
+            string koitoRoot = KoitoRoot(baseUrl);
+            HashSet<string> selectedTitles = null;
+            if (onlyFiles != null)
+            {
+                //selected tracks are looked up by title instead of fetching every count
+                List<string> rawTitles = RawTitles(onlyFiles);
+                selectedTitles = new HashSet<string>(rawTitles.Select(Normalise));
+                if (koitoRoot != null && rawTitles.Count <= selectedSearchLimit)
                 {
-                    //selected tracks are looked up by title instead of fetching every count
-                    List<string> rawTitles = RawTitles(onlyFiles);
-                    selectedTitles = new HashSet<string>(rawTitles.Select(Normalise));
-                    if (koitoRoot != null && rawTitles.Count <= selectedSearchLimit)
-                    {
-                        serverTracks = FetchKoitoForTitles(client, koitoRoot, rawTitles, out error);
-                        if (serverTracks == null)
-                        {
-                            SyncFailed(error);
-                            return;
-                        }
-                    }
-                }
-                else if (koitoRoot != null && lastSync > 0)
-                {
-                    bool tooMany;
-                    serverTracks = FetchKoitoChanges(client, koitoRoot, lastSync - syncOverlapSeconds, out tooMany, out error);
-                    incremental = serverTracks != null;
-                    if (serverTracks == null && !tooMany)
+                    serverTracks = FetchKoitoForTitles(client, koitoRoot, rawTitles, out error);
+                    if (serverTracks == null)
                     {
                         SyncFailed(error);
                         return;
                     }
                 }
-                if (serverTracks == null)
-                {
-                    serverTracks = koitoRoot != null
-                                   ? FetchKoitoPlayCounts(client, koitoRoot, out error)
-                                   : FetchListenBrainzPlayCounts(client, baseUrl, out error);
-                }
-                if (serverTracks == null)
+            }
+            else if (koitoRoot != null && lastSync > 0)
+            {
+                bool tooMany;
+                serverTracks = FetchKoitoChanges(client, koitoRoot, lastSync - syncOverlapSeconds, out tooMany, out error);
+                incremental = serverTracks != null;
+                if (serverTracks == null && !tooMany)
                 {
                     SyncFailed(error);
                     return;
                 }
-                serverTime.Stop();
+            }
+            if (serverTracks == null)
+            {
+                serverTracks = koitoRoot != null
+                               ? FetchKoitoPlayCounts(client, koitoRoot, out error)
+                               : FetchListenBrainzPlayCounts(client, baseUrl, out error);
+            }
+            if (serverTracks == null)
+            {
+                SyncFailed(error);
+                return;
+            }
+            serverTime.Stop();
 
-                if (selectedTitles != null)
+            if (selectedTitles != null)
+            {
+                serverTracks = serverTracks.Where(t => selectedTitles.Contains(Normalise(t.Title))).ToList();
+            }
+
+            if (incremental && serverTracks.Count == 0)
+            {
+                WriteLastSync(baseUrl, syncStart);
+                SyncStatus("no new listens since the last sync" + Timings(serverTime, null));
+                return;
+            }
+
+            Stopwatch libraryTime = Stopwatch.StartNew();
+            Dictionary<string, List<LibraryTrack>> library = IndexLibrary();
+            libraryTime.Stop();
+            SyncStatus("matching " + serverTracks.Count + " tracks with the library...");
+            Dictionary<long, string> koitoAlbums = new Dictionary<long, string>();
+
+            //total plays per library file, several server entries can land on one file
+            Dictionary<string, long> totals = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            int unmatched = 0;
+            int ambiguous = 0;
+            foreach (ServerTrack serverTrack in serverTracks)
+            {
+                bool skipped;
+                List<LibraryTrack> candidates = MatchLibraryTracks(serverTrack, library, duplicates,
+                                                                   st => st.AlbumId > 0 && koitoRoot != null
+                                                                         ? KoitoAlbumTitle(client, koitoRoot, st.AlbumId, koitoAlbums)
+                                                                         : null,
+                                                                   out skipped);
+                if (candidates == null)
                 {
-                    serverTracks = serverTracks.Where(t => selectedTitles.Contains(Normalise(t.Title))).ToList();
-                }
-
-                if (incremental && serverTracks.Count == 0)
-                {
-                    WriteLastSync(baseUrl, syncStart);
-                    SyncStatus("no new listens since the last sync" + Timings(serverTime, null));
-                    return;
-                }
-
-                Stopwatch libraryTime = Stopwatch.StartNew();
-                Dictionary<string, List<LibraryTrack>> library = IndexLibrary();
-                libraryTime.Stop();
-                SyncStatus("matching " + serverTracks.Count + " tracks with the library...");
-                Dictionary<long, string> koitoAlbums = new Dictionary<long, string>();
-
-                //total plays per library file, several server entries can land on one file
-                Dictionary<string, long> totals = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-                int unmatched = 0;
-                int ambiguous = 0;
-                foreach (ServerTrack serverTrack in serverTracks)
-                {
-                    List<LibraryTrack> candidates;
-                    if (!library.TryGetValue(Normalise(serverTrack.Title), out candidates)
-                        || (candidates = candidates.Where(c => ArtistMatches(c, serverTrack)).ToList()).Count == 0)
+                    if (skipped)
                     {
-                        unmatched++;
-                        continue;
-                    }
-
-                    if (candidates.Count > 1)
-                    {
-                        if (serverTrack.Album == null && serverTrack.AlbumId > 0 && koitoRoot != null)
-                        {
-                            serverTrack.Album = KoitoAlbumTitle(client, koitoRoot, serverTrack.AlbumId, koitoAlbums);
-                        }
-                        if (!String.IsNullOrEmpty(serverTrack.Album))
-                        {
-                            string album = Normalise(serverTrack.Album);
-                            List<LibraryTrack> sameAlbum = candidates.Where(c => c.Album == album).ToList();
-                            if (sameAlbum.Count > 0)
-                            {
-                                candidates = sameAlbum;
-                            }
-                        }
-                    }
-
-                    if (candidates.Count > 1)
-                    {
-                        if (duplicates == duplicatesSkip)
-                        {
-                            ambiguous++;
-                            continue;
-                        }
-                        if (duplicates == duplicatesFirst)
-                        {
-                            candidates = candidates.Take(1).ToList();
-                        }
-                    }
-
-                    foreach (LibraryTrack candidate in candidates)
-                    {
-                        long total;
-                        totals.TryGetValue(candidate.Url, out total);
-                        totals[candidate.Url] = total + serverTrack.Count;
-                    }
-                }
-
-                IEnumerable<string> targets = totals.Keys;
-                int notOnServer = 0;
-                if (onlyFiles != null)
-                {
-                    targets = onlyFiles.Where(f => totals.ContainsKey(f)).ToList();
-                    notOnServer = onlyFiles.Length - targets.Count();
-                }
-
-                int updated = 0;
-                int unchanged = 0;
-                int failed = 0;
-                int done = 0;
-                List<string> targetList = targets.ToList();
-                foreach (string url in targetList)
-                {
-                    if (++done % 200 == 0)
-                    {
-                        SyncStatus("updating play counts " + done + "/" + targetList.Count + "...");
-                    }
-                    int serverCount = (int)Math.Min(int.MaxValue, totals[url]);
-                    int current = ReadPlayCount(url);
-                    bool change = mode == syncModeMirror ? serverCount != current : serverCount > current;
-                    if (!change)
-                    {
-                        unchanged++;
-                    }
-                    else if (WritePlayCount(url, serverCount))
-                    {
-                        updated++;
+                        ambiguous++;
                     }
                     else
                     {
-                        failed++;
+                        unmatched++;
                     }
+                    continue;
                 }
 
-                if (updated > 0)
+                foreach (LibraryTrack candidate in candidates)
                 {
-                    mbApiInterface.MB_RefreshPanels();
+                    long total;
+                    totals.TryGetValue(candidate.Url, out total);
+                    totals[candidate.Url] = total + serverTrack.Count;
                 }
+            }
 
-                if (onlyFiles == null)
+            IEnumerable<string> targets = totals.Keys;
+            int notOnServer = 0;
+            if (onlyFiles != null)
+            {
+                targets = onlyFiles.Where(f => totals.ContainsKey(f)).ToList();
+                notOnServer = onlyFiles.Length - targets.Count();
+            }
+
+            int updated = 0;
+            int unchanged = 0;
+            int failed = 0;
+            int done = 0;
+            List<string> targetList = targets.ToList();
+            foreach (string url in targetList)
+            {
+                if (++done % 200 == 0)
                 {
-                    WriteLastSync(baseUrl, syncStart);
+                    SyncStatus("updating play counts " + done + "/" + targetList.Count + "...");
                 }
-
-                List<string> summary = new List<string> { updated + " play count" + (updated == 1 ? "" : "s") + " updated" };
-                summary.Add(unchanged + " unchanged");
-                if (onlyFiles != null)
+                int serverCount = (int)Math.Min(int.MaxValue, totals[url]);
+                int current = ReadPlayCount(url);
+                bool change = mode == syncModeMirror ? serverCount != current : serverCount > current;
+                if (!change)
                 {
-                    summary[0] = onlyFiles.Length + " selected track" + (onlyFiles.Length == 1 ? "" : "s") + ": " + summary[0];
-                    summary.Add(notOnServer + " not on the server");
+                    unchanged++;
+                }
+                else if (WritePlayCount(url, serverCount))
+                {
+                    updated++;
                 }
                 else
                 {
-                    summary.Add(unmatched + (incremental ? " recently played tracks" : " server tracks") + " not in the library");
+                    failed++;
                 }
-                if (ambiguous > 0)
-                {
-                    summary.Add(ambiguous + " skipped as duplicates");
-                }
-                if (failed > 0)
-                {
-                    summary.Add(failed + " couldn't be written");
-                }
-                SyncStatus(String.Join(", ", summary) + Timings(serverTime, libraryTime));
             }
+
+            if (updated > 0)
+            {
+                mbApiInterface.MB_RefreshPanels();
+            }
+
+            if (onlyFiles == null)
+            {
+                WriteLastSync(baseUrl, syncStart);
+            }
+
+            List<string> summary = new List<string> { updated + " play count" + (updated == 1 ? "" : "s") + " updated" };
+            summary.Add(unchanged + " unchanged");
+            if (onlyFiles != null)
+            {
+                summary[0] = onlyFiles.Length + " selected track" + (onlyFiles.Length == 1 ? "" : "s") + ": " + summary[0];
+                summary.Add(notOnServer + " not on the server");
+            }
+            else
+            {
+                summary.Add(unmatched + (incremental ? " recently played tracks" : " server tracks") + " not in the library");
+            }
+            if (ambiguous > 0)
+            {
+                summary.Add(ambiguous + " skipped as duplicates");
+            }
+            if (failed > 0)
+            {
+                summary.Add(failed + " couldn't be written");
+            }
+            SyncStatus(String.Join(", ", summary) + Timings(serverTime, libraryTime));
+        }
+
+        //every library file with the server track's title and artist, null when there is none
+        List<LibraryTrack> TitleArtistMatches(ServerTrack serverTrack, Dictionary<string, List<LibraryTrack>> library)
+        {
+            List<LibraryTrack> candidates;
+            if (!library.TryGetValue(Normalise(serverTrack.Title), out candidates))
+            {
+                return null;
+            }
+            candidates = candidates.Where(c => ArtistMatches(c, serverTrack)).ToList();
+            return candidates.Count == 0 ? null : candidates;
+        }
+
+        //library files for a server track, same title and artist, narrowed by album and then by the duplicates setting
+        //null when nothing matches, or when several do and duplicates says to skip them, which sets skipped
+        List<LibraryTrack> MatchLibraryTracks(ServerTrack serverTrack, Dictionary<string, List<LibraryTrack>> library, int duplicates,
+                                              Func<ServerTrack, string> lookupAlbum, out bool skipped)
+        {
+            skipped = false;
+            List<LibraryTrack> candidates = TitleArtistMatches(serverTrack, library);
+            if (candidates == null)
+            {
+                return null;
+            }
+
+            if (candidates.Count > 1)
+            {
+                if (serverTrack.Album == null && lookupAlbum != null)
+                {
+                    serverTrack.Album = lookupAlbum(serverTrack);
+                }
+                if (!String.IsNullOrEmpty(serverTrack.Album))
+                {
+                    string album = Normalise(serverTrack.Album);
+                    List<LibraryTrack> sameAlbum = candidates.Where(c => c.Album == album).ToList();
+                    if (sameAlbum.Count > 0)
+                    {
+                        candidates = sameAlbum;
+                    }
+                }
+            }
+
+            if (candidates.Count > 1)
+            {
+                if (duplicates == duplicatesSkip)
+                {
+                    skipped = true;
+                    return null;
+                }
+                if (duplicates == duplicatesFirst)
+                {
+                    candidates = candidates.Take(1).ToList();
+                }
+            }
+            return candidates;
         }
 
         //koito's web api root when the server url is koito's listenbrainz endpoint, otherwise null
@@ -368,12 +405,11 @@ namespace MusicBeePlugin
             return null;
         }
 
-        List<ServerTrack> FetchListenBrainzPlayCounts(HttpClient client, string baseUrl, out string error)
+        //the user the token belongs to, null with an error when the server isn't a listenbrainz api or rejects the token
+        string ListenBrainzUser(ApiClient client, string baseUrl, out string error)
         {
             error = null;
-            HttpStatusCode status;
             TokenCheck check = CheckToken(client, baseUrl);
-            string user = check.UserName;
             switch (check.Result)
             {
                 case TokenResult.Unreachable:
@@ -386,9 +422,21 @@ namespace MusicBeePlugin
                     error = rejectedTokenMessage;
                     return null;
             }
-            if (String.IsNullOrEmpty(user))
+            if (String.IsNullOrEmpty(check.UserName))
             {
                 error = "the server didn't say which user the token belongs to";
+                return null;
+            }
+            return check.UserName;
+        }
+
+        List<ServerTrack> FetchListenBrainzPlayCounts(ApiClient client, string baseUrl, out string error)
+        {
+            error = null;
+            HttpStatusCode status;
+            string user = ListenBrainzUser(client, baseUrl, out error);
+            if (user == null)
+            {
                 return null;
             }
 
@@ -447,7 +495,7 @@ namespace MusicBeePlugin
             return tracks;
         }
 
-        List<ServerTrack> FetchKoitoPlayCounts(HttpClient client, string root, out string error)
+        List<ServerTrack> FetchKoitoPlayCounts(ApiClient client, string root, out string error)
         {
             error = null;
             List<ServerTrack> tracks = new List<ServerTrack>();
@@ -501,12 +549,14 @@ namespace MusicBeePlugin
         }
 
         //all-time counts for koito tracks with exactly these titles, found through koito's search
-        List<ServerTrack> FetchKoitoForTitles(HttpClient client, string root, List<string> titles, out string error)
+        List<ServerTrack> FetchKoitoForTitles(ApiClient client, string root, List<string> titles, out string error)
         {
             error = null;
             HttpStatusCode status;
             HashSet<long> seen = new HashSet<long>();
             List<ServerTrack> tracks = new List<ServerTrack>();
+            //titles where a full search came back without the exact title, so it may have been crowded out
+            HashSet<string> crowded = new HashSet<string>();
             for (int i = 0; i < titles.Count; i++)
             {
                 SyncStatus("looking up selected tracks on the server (" + (i + 1) + "/" + titles.Count + ")...");
@@ -517,10 +567,17 @@ namespace MusicBeePlugin
                     return null;
                 }
                 string title = Normalise(titles[i]);
-                foreach (Dictionary<string, object> found in JsonArray(results, "tracks"))
+                List<Dictionary<string, object>> found = JsonArray(results, "tracks");
+                bool exact = false;
+                foreach (Dictionary<string, object> match in found)
                 {
-                    long id = JsonLong(found, "id");
-                    if (id <= 0 || Normalise(JsonString(found, "title")) != title || !seen.Add(id))
+                    long id = JsonLong(match, "id");
+                    if (id <= 0 || Normalise(JsonString(match, "title")) != title)
+                    {
+                        continue;
+                    }
+                    exact = true;
+                    if (!seen.Add(id))
                     {
                         continue;
                     }
@@ -539,12 +596,27 @@ namespace MusicBeePlugin
                         tracks.Add(track);
                     }
                 }
+                if (!exact && found.Count >= koitoSearchResultCap)
+                {
+                    crowded.Add(title);
+                }
+            }
+
+            if (crowded.Count > 0)
+            {
+                //common titles can fill the search with other tracks, so take them from the full list instead
+                List<ServerTrack> all = FetchKoitoPlayCounts(client, root, out error);
+                if (all == null)
+                {
+                    return null;
+                }
+                tracks.AddRange(all.Where(t => crowded.Contains(Normalise(t.Title))));
             }
             return tracks;
         }
 
         //all-time counts for just the tracks listened to since a time, null with tooMany when a full fetch is quicker
-        List<ServerTrack> FetchKoitoChanges(HttpClient client, string root, long since, out bool tooMany, out string error)
+        List<ServerTrack> FetchKoitoChanges(ApiClient client, string root, long since, out bool tooMany, out string error)
         {
             tooMany = false;
             error = null;
@@ -684,7 +756,7 @@ namespace MusicBeePlugin
                    : ((int)watch.Elapsed.TotalSeconds) + " s";
         }
 
-        string KoitoAlbumTitle(HttpClient client, string root, long albumId, Dictionary<long, string> cache)
+        string KoitoAlbumTitle(ApiClient client, string root, long albumId, Dictionary<long, string> cache)
         {
             string title;
             if (!cache.TryGetValue(albumId, out title))
@@ -699,10 +771,10 @@ namespace MusicBeePlugin
         }
 
         //get and parse a json object, waiting out listenbrainz rate limits
-        static Dictionary<string, object> GetJson(HttpClient client, string url, out HttpStatusCode status, out string error)
+        static Dictionary<string, object> GetJson(ApiClient client, string url, out HttpStatusCode status, out string error)
         {
             error = null;
-            HttpResponseMessage response = client.GetAsync(url).Result;
+            HttpResponseMessage response = client.Get(url);
             status = response.StatusCode;
             string body = response.Content.ReadAsStringAsync().Result;
 
@@ -1036,14 +1108,14 @@ namespace MusicBeePlugin
             }
         }
 
-        void SyncFailed(string error)
+        void SyncFailed(string error, string what = "play count sync")
         {
-            SyncStatus("play count sync failed: " + error);
+            SyncStatus(what + " failed: " + error);
             if (errorLog)
             {
                 try
                 {
-                    File.AppendAllText(DataFolder() + "error.log", DateTime.Now + " play count sync failed: " + error + Environment.NewLine);
+                    File.AppendAllText(DataFolder() + "error.log", DateTime.Now + " " + what + " failed: " + error + Environment.NewLine);
                 }
                 catch
                 {

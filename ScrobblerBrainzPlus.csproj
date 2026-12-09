@@ -55,6 +55,7 @@
     <Compile Include="ScrobblerBrainz.cs" />
     <Compile Include="ScrobblerBrainzPlus.cs" />
     <Compile Include="PlayCountSync.cs" />
+    <Compile Include="LovedSync.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>

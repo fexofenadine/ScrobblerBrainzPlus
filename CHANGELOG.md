@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.3.0
+10/12/2026
+
+### Added
+- Loved track sync with ListenBrainz, in both directions and each one optional (all three new settings are off by default):
+  - *Tools->ScrobblerBrainz+: Sync loved tracks* loves the tracks you've loved on ListenBrainz in MusicBee, and can be given a hotkey. Setting: **Sync loved tracks from the server when MusicBee starts**.
+  - Setting: **Send loves and unloves to the server as they happen**. Loving or unloving a track in MusicBee sends it to ListenBrainz, using the recording MusicBrainz ID in the file's tags. Tracks without one aren't sent. Loves that can't be sent, because the server is down, are kept in `ScrobblerBrainzPlus\pending-loves.dat` and sent when MusicBee next starts or syncs loved tracks.
+  - Setting: **When syncing, clear loves in MusicBee that the server doesn't have**. It never clears when the server has no loved tracks, when some of its loved tracks couldn't be identified, for another copy of a loved track, or for a love that's waiting to be sent. Bans are never touched.
+  - Changes made by the sync aren't sent back to the server, and changing a star rating doesn't send anything.
+  - Koito and other servers without loved tracks are refused, and the loved settings are greyed out for Koito's URL.
+
+### Changed
+- The settings now open in their own dialog from the plugin's **Configure** button, grouped into Server, Scrobbling, Play counts and Loved tracks, instead of inline in MusicBee's preferences. The dialog uses MusicBee's skin colours and font, scrolls when it's taller than the screen, and saves with **OK**, which now refuses to save while a value is invalid instead of quietly keeping the old one.
+- One shared HTTP client is used for every request, instead of a new one for each MusicBee notification, sync and test. The token and the request timeout still apply per request, so changes to either take effect straight away.
+- The user token is trimmed of surrounding spaces when it's saved.
+
+### Fixed
+- A selected-track play count sync on Koito could report a track with a common title as not on the server. Koito's search only keeps the best 8 of the first 50 partial matches, so the exact title could be crowded out. When a search comes back full without it, those titles are now found through Koito's full play count list instead.
+
 ## 2.2.2
 28/11/2026
 

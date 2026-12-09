@@ -5,6 +5,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Properties = ScrobblerBrainzPlus.Properties;
@@ -35,7 +37,7 @@ namespace MusicBeePlugin
         public bool offlineCache = true;
         public bool errorLog = true;
 
-        //config panel controls
+        //settings dialog controls, only valid while the dialog is open
         TextBox serverUrlTextBox;
         TextBox minTrackLengthTextBox;
         TextBox retryCountTextBox;
@@ -45,11 +47,53 @@ namespace MusicBeePlugin
         CheckBox offlineCacheCheckBox;
         CheckBox errorLogCheckBox;
         CheckBox syncOnStartupCheckBox;
+        CheckBox syncLovesOnStartupCheckBox;
+        CheckBox sendLovesCheckBox;
+        CheckBox clearLovesCheckBox;
         ComboBox syncModeComboBox;
         ComboBox duplicatesComboBox;
         Button testButton;
+        //tallest the settings dialog may be in pixels, 0 means most of the screen
+        int configMaxHeight = 0;
 
-        const int configRowCount = 13;
+        //one http client for the whole plugin, each request carries its own token and timeout
+        static readonly HttpClient sharedHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+
+        class ApiClient
+        {
+            readonly string token;
+            readonly int timeoutSeconds;
+
+            public ApiClient(string token, int timeoutSeconds)
+            {
+                this.token = token;
+                this.timeoutSeconds = timeoutSeconds;
+            }
+
+            public HttpResponseMessage Get(string url)
+            {
+                return Send(HttpMethod.Get, url, null);
+            }
+
+            public HttpResponseMessage PostJson(string url, string json)
+            {
+                return Send(HttpMethod.Post, url, json);
+            }
+
+            HttpResponseMessage Send(HttpMethod method, string url, string json)
+            {
+                using (HttpRequestMessage request = new HttpRequestMessage(method, url))
+                using (CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                {
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Token", token);
+                    if (json != null)
+                    {
+                        request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    }
+                    return sharedHttp.SendAsync(request, timeout.Token).Result;
+                }
+            }
+        }
 
         //carry settings over from the previous musicbee version's user.config
         void UpgradeSettings()
@@ -81,6 +125,7 @@ namespace MusicBeePlugin
             offlineCache = s.offlineCache;
             errorLog = s.errorLog;
             LoadPlayCountSettings();
+            LoadLovedSettings();
         }
 
         static int Clamp(int value, int min, int max)
@@ -170,22 +215,6 @@ namespace MusicBeePlugin
             }
         }
 
-        //row height from the textbox height for the given font plus a dpi scaled gap
-        int ConfigRowHeight(Font font, float scale)
-        {
-            using (TextBox probe = new TextBox())
-            {
-                probe.Font = font;
-                probe.BorderStyle = BorderStyle.FixedSingle;
-                return Math.Max(probe.PreferredHeight, font.Height + 8) + (int)Math.Ceiling(6 * scale);
-            }
-        }
-
-        int ConfigPanelHeight()
-        {
-            return ConfigRowHeight(PanelFont(), DpiScale(null)) * configRowCount;
-        }
-
         //colour of the skin's input controls, as used for upstream's token box
         Color SkinColour(ElementComponent component)
         {
@@ -235,14 +264,43 @@ namespace MusicBeePlugin
             return checkBox;
         }
 
-        void BuildConfigPanel(Panel configPanel)
+        //colour from the skin, or a system colour when musicbee doesn't give one
+        Color DialogColour(SkinElement element, ElementComponent component, Color fallback)
         {
-            float scale = DpiScale(configPanel);
-            int rowHeight = ConfigRowHeight(configPanel.Font, scale);
+            try
+            {
+                Color colour = Color.FromArgb(mbApiInterface.Setting_GetSkinElementColour(element, ElementState.ElementStateDefault, component));
+                return colour.A == 0 ? fallback : colour;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        //the settings dialog, built when it's opened and styled with the skin's colours and font
+        Form BuildConfigForm()
+        {
+            Font font = PanelFont();
+            float scale = DpiScale(null);
             int gap = (int)(10 * scale);
+            int pad = (int)Math.Ceiling(3 * scale);
             //wide enough for a listenbrainz token, narrow enough for a few digits, at any font size
-            int wideWidth = Math.Max((int)(300 * scale), TextRenderer.MeasureText("00000000-0000-0000-0000-000000000000", configPanel.Font).Width + gap);
-            int narrowWidth = Math.Max((int)(50 * scale), TextRenderer.MeasureText("00000", configPanel.Font).Width + gap);
+            int wideWidth = Math.Max((int)(300 * scale), TextRenderer.MeasureText("00000000-0000-0000-0000-000000000000", font).Width + gap);
+            int narrowWidth = Math.Max((int)(50 * scale), TextRenderer.MeasureText("00000", font).Width + gap);
+
+            Form form = new Form();
+            form.Font = font;
+            form.Text = about.Name + " settings";
+            form.AutoScaleMode = AutoScaleMode.None;
+            form.FormBorderStyle = FormBorderStyle.FixedDialog;
+            form.MaximizeBox = false;
+            form.MinimizeBox = false;
+            form.ShowInTaskbar = false;
+            form.StartPosition = FormStartPosition.CenterParent;
+            form.Padding = new Padding(gap);
+            form.BackColor = DialogColour(SkinElement.SkinInputPanel, ElementComponent.ComponentBackground, SystemColors.Control);
+            form.ForeColor = DialogColour(SkinElement.SkinInputPanelLabel, ElementComponent.ComponentForeground, SystemColors.ControlText);
 
             serverUrlTextBox = NewTextBox(serverUrl, wideWidth);
             userTokenTextBox = NewTextBox(userToken, wideWidth);
@@ -255,75 +313,190 @@ namespace MusicBeePlugin
             errorLogCheckBox = NewCheckBox("Write failed submissions to error.log", errorLog);
             syncOnStartupCheckBox = NewCheckBox("Sync play counts from the server when MusicBee starts", syncPlayCountsOnStartup);
             syncModeComboBox = NewComboBox(new[] { "Only raise MusicBee's count", "Mirror the server's count" },
-                                           playCountSyncMode, configPanel.Font, gap);
+                                           playCountSyncMode, font, gap);
             duplicatesComboBox = NewComboBox(new[] { "Update the first copy", "Update all copies", "Skip them" },
-                                             playCountDuplicates, configPanel.Font, gap);
+                                             playCountDuplicates, font, gap);
+            syncLovesOnStartupCheckBox = NewCheckBox("Sync loved tracks from the server when MusicBee starts", syncLovesOnStartup);
+            sendLovesCheckBox = NewCheckBox("Send loves and unloves to the server as they happen", sendLoves);
+            clearLovesCheckBox = NewCheckBox("When syncing, clear loves in MusicBee that the server doesn't have", clearLoves);
 
-            testButton = new Button();
-            testButton.Text = "Test";
-            testButton.AutoSize = true;
-            testButton.FlatStyle = FlatStyle.Flat;
-            StyleInput(testButton);
-            testButton.FlatAppearance.BorderColor = SkinColour(ElementComponent.ComponentBorder);
+            //the test button matches the token box in height, measured with the form's font
+            testButton = NewButton("Test");
+            testButton.Font = font;
             testButton.Click += TestButton_Click;
-
-            //each row is a label (or null) and its controls, laid out left to right
-            List<KeyValuePair<string, Control[]>> rows = new List<KeyValuePair<string, Control[]>>
+            int inputHeight;
+            using (TextBox probe = new TextBox())
             {
-                new KeyValuePair<string, Control[]>("Server URL:", new Control[] { serverUrlTextBox }),
-                new KeyValuePair<string, Control[]>("User token:", new Control[] { userTokenTextBox, testButton }),
-                new KeyValuePair<string, Control[]>("Minimum track length (s):", new Control[] { minTrackLengthTextBox, NewHint("0 scrobbles every track") }),
-                new KeyValuePair<string, Control[]>("Retries:", new Control[] { retryCountTextBox }),
-                new KeyValuePair<string, Control[]>("Request timeout (s):", new Control[] { requestTimeoutTextBox }),
-                new KeyValuePair<string, Control[]>(null, new Control[] { sendNowPlayingCheckBox }),
-                new KeyValuePair<string, Control[]>(null, new Control[] { sendMbidsCheckBox }),
-                new KeyValuePair<string, Control[]>(null, new Control[] { offlineCacheCheckBox }),
-                new KeyValuePair<string, Control[]>(null, new Control[] { errorLogCheckBox }),
-                new KeyValuePair<string, Control[]>(null, new Control[] { syncOnStartupCheckBox }),
-                new KeyValuePair<string, Control[]>("When play counts differ:", new Control[] { syncModeComboBox }),
-                new KeyValuePair<string, Control[]>("Tracks in several albums:", new Control[] { duplicatesComboBox }),
-                new KeyValuePair<string, Control[]>("Version:", new Control[] { NewHint(ClientVersion()), NewProjectLink() }),
-            };
+                probe.Font = font;
+                probe.BorderStyle = BorderStyle.FixedSingle;
+                inputHeight = probe.PreferredHeight;
+            }
+            Size buttonSize = testButton.PreferredSize;
+            testButton.AutoSize = false;
+            testButton.Size = new Size(buttonSize.Width + gap, inputHeight);
 
-            //add everything first so labels pick up the panel font before measuring
-            List<Label> labels = new List<Label>();
-            foreach (KeyValuePair<string, Control[]> row in rows)
+            TableLayoutPanel table = new TableLayoutPanel();
+            table.AutoSize = true;
+            table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            table.ColumnCount = 2;
+            table.Margin = Padding.Empty;
+            int row = 0;
+
+            void AddSection(string title)
             {
-                Label label = new Label();
-                label.AutoSize = true;
-                label.Text = row.Key ?? "";
-                labels.Add(label);
-                configPanel.Controls.Add(label);
-                configPanel.Controls.AddRange(row.Value);
+                Label heading = new Label();
+                heading.AutoSize = true;
+                heading.Text = title;
+                heading.Font = new Font(font, FontStyle.Bold);
+                heading.Margin = new Padding(0, row == 0 ? 0 : gap, 0, pad);
+                table.Controls.Add(heading, 0, row);
+                table.SetColumnSpan(heading, 2);
+                row++;
             }
 
-            int inputLeft = 0;
-            foreach (Label label in labels)
+            void AddRow(string label, params Control[] controls)
             {
-                inputLeft = Math.Max(inputLeft, label.PreferredWidth);
-            }
-            inputLeft += gap;
+                Label caption = new Label();
+                caption.AutoSize = true;
+                caption.Text = label;
+                caption.Anchor = AnchorStyles.Left;
+                caption.Margin = new Padding(0, pad, gap, pad);
+                table.Controls.Add(caption, 0, row);
 
-            for (int i = 0; i < rows.Count; i++)
-            {
-                int top = i * rowHeight;
-                int inputHeight = userTokenTextBox.Height;
-                labels[i].Location = new Point(0, top + (inputHeight - labels[i].PreferredHeight) / 2);
-                int left = inputLeft;
-                foreach (Control control in rows[i].Value)
+                FlowLayoutPanel flow = new FlowLayoutPanel();
+                flow.AutoSize = true;
+                flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                flow.WrapContents = false;
+                flow.Margin = new Padding(0, pad, 0, pad);
+                foreach (Control control in controls)
                 {
-                    int height = control is TextBox ? control.Height : control.PreferredSize.Height;
-                    if (control == testButton)
-                    {
-                        testButton.AutoSize = false;
-                        testButton.Height = inputHeight;
-                        testButton.Width = testButton.PreferredSize.Width + gap;
-                        height = inputHeight;
-                    }
-                    control.Location = new Point(left, top + (inputHeight - height) / 2);
-                    left += control.Width + gap;
+                    control.Anchor = AnchorStyles.Left;
+                    control.Margin = new Padding(0, 0, gap, 0);
+                    flow.Controls.Add(control);
                 }
+                table.Controls.Add(flow, 1, row);
+                row++;
             }
+
+            void AddWide(Control control)
+            {
+                control.Margin = new Padding(0, pad, 0, pad);
+                table.Controls.Add(control, 0, row);
+                table.SetColumnSpan(control, 2);
+                row++;
+            }
+
+            AddSection("Server");
+            AddRow("Server URL:", serverUrlTextBox);
+            AddRow("User token:", userTokenTextBox, testButton);
+            AddRow("Request timeout (s):", requestTimeoutTextBox);
+            AddSection("Scrobbling");
+            AddRow("Minimum track length (s):", minTrackLengthTextBox, NewHint("0 scrobbles every track"));
+            AddRow("Retries:", retryCountTextBox);
+            AddWide(sendNowPlayingCheckBox);
+            AddWide(sendMbidsCheckBox);
+            AddWide(offlineCacheCheckBox);
+            AddWide(errorLogCheckBox);
+            AddSection("Play counts");
+            AddWide(syncOnStartupCheckBox);
+            AddRow("When play counts differ:", syncModeComboBox);
+            AddRow("Tracks in several albums:", duplicatesComboBox);
+            AddSection("Loved tracks");
+            Label lovedNote = NewHint("ListenBrainz only: Koito and other servers don't keep loved tracks.");
+            AddWide(lovedNote);
+            AddWide(syncLovesOnStartupCheckBox);
+            AddWide(sendLovesCheckBox);
+            AddWide(clearLovesCheckBox);
+            AddRow("Version:", NewHint(ClientVersion()), NewProjectLink());
+
+            //koito has no loved tracks, so the loved options do nothing with it
+            EventHandler updateLoved = (sender, e) =>
+            {
+                bool available = KoitoRoot(BaseUrl(serverUrlTextBox.Text)) == null;
+                syncLovesOnStartupCheckBox.Enabled = available;
+                sendLovesCheckBox.Enabled = available;
+                clearLovesCheckBox.Enabled = available;
+            };
+            serverUrlTextBox.TextChanged += updateLoved;
+            updateLoved(null, EventArgs.Empty);
+
+            Button okButton = NewButton("OK");
+            Button cancelButton = NewButton("Cancel");
+            okButton.Click += (sender, e) =>
+            {
+                if (SaveConfig())
+                {
+                    form.DialogResult = DialogResult.OK;
+                }
+            };
+            cancelButton.DialogResult = DialogResult.Cancel;
+            form.AcceptButton = okButton;
+            form.CancelButton = cancelButton;
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.AutoSize = true;
+            buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Dock = DockStyle.Bottom;
+            buttons.Padding = new Padding(0, gap, 0, 0);
+            okButton.Margin = new Padding(gap, 0, 0, 0);
+            cancelButton.Margin = Padding.Empty;
+            buttons.Controls.Add(cancelButton);
+            buttons.Controls.Add(okButton);
+
+            //the settings scroll when they're taller than the screen, as they can be at large fonts
+            Panel scroll = new Panel();
+            scroll.AutoScroll = true;
+            scroll.Dock = DockStyle.Fill;
+            scroll.Controls.Add(table);
+            form.Controls.Add(scroll);
+            form.Controls.Add(buttons);
+
+            //sized when the form loads and again once shown, measuring any earlier comes out a few pixels too small
+            form.Load += (sender, e) => FitConfigForm(form, table, buttons);
+            form.Shown += (sender, e) => FitConfigForm(form, table, buttons);
+            return form;
+        }
+
+        //the form fits its settings, or the screen when they're taller
+        void FitConfigForm(Form form, Control table, Control buttons)
+        {
+            table.PerformLayout();
+            Size wanted = table.GetPreferredSize(Size.Empty);
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            int chrome = SystemInformation.CaptionHeight + SystemInformation.FrameBorderSize.Height * 2;
+            int maxHeight = configMaxHeight > 0 ? configMaxHeight : area.Height * 9 / 10 - chrome;
+            int height = wanted.Height + buttons.PreferredSize.Height + form.Padding.Vertical;
+            int width = wanted.Width + form.Padding.Horizontal;
+            if (height > maxHeight)
+            {
+                height = maxHeight;
+                width += SystemInformation.VerticalScrollBarWidth;
+            }
+            form.ClientSize = new Size(Math.Min(width, area.Width * 9 / 10), height);
+        }
+
+        Button NewButton(string text)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.AutoSize = true;
+            button.FlatStyle = FlatStyle.Flat;
+            StyleInput(button);
+            button.FlatAppearance.BorderColor = SkinColour(ElementComponent.ComponentBorder);
+            return button;
+        }
+
+        //opens the settings dialog, it saves itself when OK is clicked
+        void ShowConfigDialog()
+        {
+            using (Form form = BuildConfigForm())
+            {
+                form.ShowDialog();
+            }
+            serverUrlTextBox = null;
+            userTokenTextBox = null;
+            testButton = null;
         }
 
         //link to the github page, in the skin's text colour so it stays readable on dark skins
@@ -359,31 +532,32 @@ namespace MusicBeePlugin
             return hint;
         }
 
-        //read, validate and store the panel values, keeping old values for anything invalid
-        void SavePlusSettings()
+        //validates the dialog, and stores and saves everything only when all of it is valid
+        bool SaveConfig()
         {
-            if (serverUrlTextBox == null)
-            {
-                return;
-            }
-
             List<string> problems = new List<string>();
 
             string reason;
             string url = serverUrlTextBox.Text.Trim();
-            if (IsValidServerUrl(url, out reason))
-            {
-                serverUrl = url.Length == 0 ? defaultServerUrl : url;
-            }
-            else
+            if (!IsValidServerUrl(url, out reason))
             {
                 problems.Add(reason);
             }
-            serverUrlTextBox.Text = serverUrl;
+            int? minLength = ReadNumber(minTrackLengthTextBox, "Minimum track length", 0, minTrackLengthMax, problems);
+            int? retries = ReadNumber(retryCountTextBox, "Retries", retryCountMin, retryCountMax, problems);
+            int? timeout = ReadNumber(requestTimeoutTextBox, "Request timeout", requestTimeoutMin, requestTimeoutMax, problems);
 
-            minTrackLengthSeconds = ReadNumber(minTrackLengthTextBox, "Minimum track length", 0, minTrackLengthMax, minTrackLengthSeconds, problems);
-            retryCount = ReadNumber(retryCountTextBox, "Retries", retryCountMin, retryCountMax, retryCount, problems);
-            requestTimeoutSeconds = ReadNumber(requestTimeoutTextBox, "Request timeout", requestTimeoutMin, requestTimeoutMax, requestTimeoutSeconds, problems);
+            if (problems.Count > 0)
+            {
+                MessageBox.Show(String.Join(Environment.NewLine, problems), about.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            userToken = userTokenTextBox.Text.Trim();
+            serverUrl = url.Length == 0 ? defaultServerUrl : url;
+            minTrackLengthSeconds = minLength.Value;
+            retryCount = retries.Value;
+            requestTimeoutSeconds = timeout.Value;
             sendNowPlaying = sendNowPlayingCheckBox.Checked;
             sendMbids = sendMbidsCheckBox.Checked;
             offlineCache = offlineCacheCheckBox.Checked;
@@ -391,11 +565,12 @@ namespace MusicBeePlugin
             syncPlayCountsOnStartup = syncOnStartupCheckBox.Checked;
             playCountSyncMode = syncModeComboBox.SelectedIndex;
             playCountDuplicates = duplicatesComboBox.SelectedIndex;
+            syncLovesOnStartup = syncLovesOnStartupCheckBox.Checked;
+            sendLoves = sendLovesCheckBox.Checked;
+            clearLoves = clearLovesCheckBox.Checked;
 
             Properties.Settings s = Properties.Settings.Default;
-            s.syncPlayCountsOnStartup = syncPlayCountsOnStartup;
-            s.playCountSyncMode = playCountSyncMode;
-            s.playCountDuplicates = playCountDuplicates;
+            s.userToken = userToken;
             s.serverUrl = serverUrl;
             s.sendNowPlaying = sendNowPlaying;
             s.sendMbids = sendMbids;
@@ -404,26 +579,25 @@ namespace MusicBeePlugin
             s.requestTimeoutSeconds = requestTimeoutSeconds;
             s.offlineCache = offlineCache;
             s.errorLog = errorLog;
-
-            if (problems.Count > 0)
-            {
-                MessageBox.Show(String.Join(Environment.NewLine, problems) + Environment.NewLine + Environment.NewLine
-                                + "The previous value was kept for each of these.",
-                                about.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            s.syncPlayCountsOnStartup = syncPlayCountsOnStartup;
+            s.playCountSyncMode = playCountSyncMode;
+            s.playCountDuplicates = playCountDuplicates;
+            s.syncLovesOnStartup = syncLovesOnStartup;
+            s.sendLoves = sendLoves;
+            s.clearLoves = clearLoves;
+            s.Save();
+            return true;
         }
 
-        static int ReadNumber(TextBox textBox, string name, int min, int max, int previous, List<string> problems)
+        static int? ReadNumber(TextBox textBox, string name, int min, int max, List<string> problems)
         {
             int value;
             if (int.TryParse(textBox.Text.Trim(), out value) && value >= min && value <= max)
             {
-                textBox.Text = value.ToString();
                 return value;
             }
             problems.Add(name + " must be a whole number from " + min + " to " + max + ".");
-            textBox.Text = previous.ToString();
-            return previous;
+            return null;
         }
 
         //checks the token in the panel against the server in the panel, before saving
@@ -454,10 +628,7 @@ namespace MusicBeePlugin
             testButton.Enabled = false;
             Task.Run(() =>
             {
-                using (HttpClient client = NewClient(token, timeout))
-                {
-                    return CheckToken(client, baseUrl);
-                }
+                return CheckToken(new ApiClient(token, timeout), baseUrl);
             }).ContinueWith(t =>
             {
                 //the preferences window may have closed while waiting
@@ -492,14 +663,6 @@ namespace MusicBeePlugin
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
-        static HttpClient NewClient(string token, int timeoutSeconds)
-        {
-            HttpClient client = new HttpClient();
-            client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Token", token);
-            return client;
-        }
-
         enum TokenResult { Valid, Rejected, NotListenBrainz, Unreachable }
 
         class TokenCheck
@@ -511,7 +674,7 @@ namespace MusicBeePlugin
         }
 
         //asks the server's validate-token endpoint about the client's token, used by the test button and the play count sync
-        static TokenCheck CheckToken(HttpClient client, string baseUrl)
+        static TokenCheck CheckToken(ApiClient client, string baseUrl)
         {
             TokenCheck check = new TokenCheck();
             try
